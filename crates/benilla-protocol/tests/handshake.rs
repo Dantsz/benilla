@@ -6,12 +6,56 @@ use std::net::{TcpListener, TcpStream};
 use std::thread;
 
 use benilla_protocol::messages::opcode;
-use benilla_protocol::{messages, WorldSession};
+use benilla_protocol::{messages, ClientStream, WorldSession};
 use benilla_srp::vanilla_header::HeaderCrypto;
 use benilla_srp::SESSION_KEY_LENGTH;
 
 const SESSION_KEY: [u8; SESSION_KEY_LENGTH] = [7u8; SESSION_KEY_LENGTH];
 const SERVER_SEED: u32 = 0xDEAD_BEEF;
+
+struct SuppliedStream(TcpStream);
+
+impl Read for SuppliedStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl Write for SuppliedStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl ClientStream for SuppliedStream {
+    fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> std::io::Result<()> {
+        self.0.set_read_timeout(timeout)
+    }
+
+    fn set_tcp_nodelay(&self, enabled: bool) -> std::io::Result<()> {
+        self.0.set_nodelay(enabled)
+    }
+
+    fn poll_readable(&mut self) -> std::io::Result<bool> {
+        self.0.set_nonblocking(true)?;
+        let result = self.0.peek(&mut [0; 1]);
+        self.0.set_nonblocking(false)?;
+        match result {
+            Ok(0) => Err(std::io::ErrorKind::UnexpectedEof.into()),
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn try_clone_box(&self) -> std::io::Result<Box<dyn ClientStream>> {
+        Ok(Box::new(Self(self.0.try_clone()?)))
+    }
+}
 
 /// Write one server packet: `u16` BE size (opcode plus body) and `u16` LE opcode, encrypted once
 /// `crypto` is set, then the plaintext body.
@@ -70,6 +114,15 @@ fn fake_server(pre: Vec<(u16, Vec<u8>)>) -> String {
 fn auth_response_alone_completes_the_handshake() {
     let addr = fake_server(vec![]);
     assert!(WorldSession::connect(&addr, "one", SESSION_KEY).is_ok());
+}
+
+#[test]
+fn a_supplied_stream_completes_the_handshake_without_dialing() {
+    let addr = fake_server(vec![]);
+    let stream = SuppliedStream(TcpStream::connect(addr).unwrap());
+    let session = WorldSession::connect_stream(stream, "one", SESSION_KEY).unwrap();
+    let (reader, writer) = session.into_split().unwrap();
+    WorldSession::rejoin(reader, writer).unwrap();
 }
 
 /// The server interleaves its own packets ahead of the auth response.

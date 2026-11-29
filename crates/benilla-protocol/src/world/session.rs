@@ -1,4 +1,3 @@
-use std::net::TcpStream;
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -6,6 +5,7 @@ use benilla_srp::vanilla_header::{HeaderCrypto, ProofSeed};
 use benilla_srp::{NormalizedString, SESSION_KEY_LENGTH};
 
 use crate::messages::{self, opcode, Character, MoveMode, ServerPacket};
+use crate::ClientStream;
 
 use super::movement::{client_uptime_ms, movement_info, MOVEMENT_FLAG_FORWARD};
 use super::reader::WorldReader;
@@ -45,7 +45,7 @@ impl std::error::Error for WorldAuthReject {}
 
 /// An authenticated world-server session with 1.12 header obfuscation active.
 pub struct WorldSession {
-    stream: TcpStream,
+    stream: Box<dyn ClientStream>,
     crypto: HeaderCrypto,
     link: LinkFacts,
     /// The bytes this connection carried, shared with both halves of a split.
@@ -111,8 +111,38 @@ impl WorldSession {
         session_key: [u8; SESSION_KEY_LENGTH],
         on_event: &mut dyn FnMut(WorldConnectEvent) -> bool,
     ) -> Result<Self> {
+        let stream = crate::transport::tcp(
+            crate::dial_world(address).context("connecting to world server")?,
+        );
+        Self::connect_stream_queued_boxed(stream, username, session_key, on_event)
+    }
+
+    /// Complete the world handshake over a connection the caller has already opened.
+    pub fn connect_stream(
+        stream: impl ClientStream + 'static,
+        username: &str,
+        session_key: [u8; SESSION_KEY_LENGTH],
+    ) -> Result<Self> {
+        Self::connect_stream_queued(stream, username, session_key, &mut |_| true)
+    }
+
+    /// [`Self::connect_stream`], reporting the connected and queued states.
+    pub fn connect_stream_queued(
+        stream: impl ClientStream + 'static,
+        username: &str,
+        session_key: [u8; SESSION_KEY_LENGTH],
+        on_event: &mut dyn FnMut(WorldConnectEvent) -> bool,
+    ) -> Result<Self> {
+        Self::connect_stream_queued_boxed(Box::new(stream), username, session_key, on_event)
+    }
+
+    fn connect_stream_queued_boxed(
+        mut stream: Box<dyn ClientStream>,
+        username: &str,
+        session_key: [u8; SESSION_KEY_LENGTH],
+        on_event: &mut dyn FnMut(WorldConnectEvent) -> bool,
+    ) -> Result<Self> {
         let mut queued = false;
-        let mut stream = crate::dial_world(address).context("connecting to world server")?;
         // The connect hook's reset (`0x537b90`): the counts start at zero and the clock now.
         let traffic = Arc::new(LinkTraffic::new());
         if !on_event(WorldConnectEvent::Connected) {
@@ -120,7 +150,7 @@ impl WorldSession {
         }
         // Nagle off: the reference sets `TCP_NODELAY` on its game socket (`0x5bca60`).
         stream
-            .set_nodelay(true)
+            .set_tcp_nodelay(true)
             .context("disabling Nagle (TCP_NODELAY) on the world socket")?;
         // `into_split` clears this for the streaming phase, where a quiet world is legal.
         stream
@@ -325,29 +355,18 @@ impl WorldSession {
     /// `0x46c540`). A closed or failed socket is an error, a packet sent unasked is read as a
     /// stray, a quiet link is `Ok`. Nothing is sent, and a read waits only on a packet begun.
     pub fn poll_link(&mut self) -> Result<()> {
-        self.stream
-            .set_nonblocking(true)
-            .context("polling the world socket")?;
-        let peeked = self.stream.peek(&mut [0u8; 1]);
-        self.stream
-            .set_nonblocking(false)
-            .context("restoring the world socket")?;
-        match peeked {
-            Ok(0) => bail!("world stream closed: the server ended the connection"),
-            Ok(_) => {
+        match self
+            .stream
+            .poll_readable()
+            .context("polling the world socket")
+        {
+            Ok(true) => {
                 if let Some(packet) = self.recv_parsed()? {
                     self.note_stray(packet);
                 }
                 Ok(())
             }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                ) =>
-            {
-                Ok(())
-            }
+            Ok(false) => Ok(()),
             Err(e) => Err(anyhow!("world stream closed: {e}")),
         }
     }
@@ -909,7 +928,7 @@ impl WorldSession {
             .context("clearing handshake read timeout")?;
         let read_stream = self
             .stream
-            .try_clone()
+            .try_clone_box()
             .context("cloning world socket for split")?;
         let (encrypter, decrypter) = self.crypto.split();
         Ok((

@@ -4,6 +4,7 @@
 pub mod auth;
 pub mod events;
 pub mod messages;
+pub mod transport;
 pub mod world;
 
 #[cfg(test)]
@@ -22,6 +23,7 @@ pub use messages::{
     ServerPacket, SpeedKind, SplineMode, TransportPose, WowTime, CHARACTER_FLAG_GHOST,
     CHARACTER_FLAG_HIDE_CLOAK, CHARACTER_FLAG_HIDE_HELM, CHARACTER_FLAG_RENAME,
 };
+pub use transport::ClientStream;
 pub use world::{
     observe_sends, CharListFailed, LinkTraffic, SendObserver, Unparsed, WorldAuthReject,
     WorldConnectEvent, WorldReader, WorldSession, WorldWriter, WORLD_PORT,
@@ -258,7 +260,7 @@ pub struct Logon {
     /// empty and the link still up.
     pub realms_refused: bool,
     /// `None` once the link has failed a refresh; the held list is then final.
-    stream: Option<TcpStream>,
+    stream: Option<Box<dyn ClientStream>>,
     /// The PIN's digits, when the account asked for one: what the keys pressed showed.
     pin: Option<Vec<u8>>,
     /// The challenge asked for a PIN.
@@ -344,6 +346,27 @@ pub fn logon(realmlist: &str, username: &str, password: &str, locale: u32) -> Re
     )
 }
 
+/// The full logon over a connection the caller has already opened.
+pub fn logon_with_stream(
+    stream: impl ClientStream + 'static,
+    username: &str,
+    password: &str,
+    locale: u32,
+) -> Result<Logon> {
+    logon_with_stream_and_pin(
+        stream,
+        username,
+        password,
+        locale,
+        &mut |_| {
+            Err(anyhow!(
+                "the account asks for a PIN, which this logon cannot enter"
+            ))
+        },
+        &mut |_| {},
+    )
+}
+
 /// [`logon`], with `pin` asked for the keys pressed when the challenge asks for a PIN: it gets the
 /// keypad's grid ([`auth::pin::grid`]) and returns the positions pressed on it, as `PINEntered`
 /// hands them on (`0x46d1c0` → `0x5b3120`), or an error that ends the logon there, before the
@@ -363,21 +386,56 @@ pub fn logon_with_pin(
     pin: &mut dyn FnMut(&[u8; 10]) -> Result<Vec<u8>>,
     stage: &mut dyn FnMut(LoginStage),
 ) -> Result<Logon> {
+    let (target, address) = logon_target(realmlist)?;
+    logon_dialed_with_pin(
+        username,
+        password,
+        locale,
+        pin,
+        stage,
+        MAX_CHALLENGE_DIALS,
+        || connect(target, &address).map(transport::tcp),
+    )
+}
+
+/// [`logon_with_pin`] over a connection the caller has already opened.
+pub fn logon_with_stream_and_pin(
+    stream: impl ClientStream + 'static,
+    username: &str,
+    password: &str,
+    locale: u32,
+    pin: &mut dyn FnMut(&[u8; 10]) -> Result<Vec<u8>>,
+    stage: &mut dyn FnMut(LoginStage),
+) -> Result<Logon> {
+    let mut stream = Some(Box::new(stream) as Box<dyn ClientStream>);
+    logon_dialed_with_pin(username, password, locale, pin, stage, 1, || {
+        stream
+            .take()
+            .ok_or_else(|| anyhow!("the supplied logon stream was already used"))
+    })
+}
+
+fn logon_dialed_with_pin(
+    username: &str,
+    password: &str,
+    locale: u32,
+    pin: &mut dyn FnMut(&[u8; 10]) -> Result<Vec<u8>>,
+    stage: &mut dyn FnMut(LoginStage),
+    attempts: u32,
+    mut dial: impl FnMut() -> Result<Box<dyn ClientStream>>,
+) -> Result<Logon> {
     let username_n =
         NormalizedString::new(username).map_err(|e| anyhow!("invalid username: {e}"))?;
     let password_n =
         NormalizedString::new(password).map_err(|e| anyhow!("invalid password: {e}"))?;
-    // One draw per login, as the reference dials once: the redials below go to the same address.
-    let (target, address) = logon_target(realmlist)?;
-
     // The account name goes uppercased, as SRP6 hashes it. About one `B` in 137 serializes
     // differently in the client and mangos (a right password gets 0x04), so redial for a fresh
     // one; realmd counts nothing before the proof (`AuthSocket::_HandleLogonChallenge`).
     let (mut stream, reply, server_public_key) = {
         let mut dialed = None;
-        for dial in 0..MAX_CHALLENGE_DIALS {
-            let mut stream = connect(target, &address)?;
-            if dial == 0 {
+        for attempt in 0..attempts {
+            let mut stream = dial()?;
+            if attempt == 0 {
                 stage(LoginStage::Authenticating);
             }
             auth::write_logon_challenge(
@@ -456,7 +514,7 @@ pub fn logon_with_pin(
 
 /// An authenticated logon's tail: the realm list over the same socket.
 fn finish_logon(
-    mut stream: TcpStream,
+    mut stream: Box<dyn ClientStream>,
     session_key: [u8; SESSION_KEY_LENGTH],
     pin: Option<Vec<u8>>,
     pin_asked: bool,
